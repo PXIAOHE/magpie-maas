@@ -130,4 +130,4 @@ node smoke-browser-login.mjs   # 用 CDP 模拟登录态，验证能自动读到
 
 本仓库基于上游 v0.1.6，修好了 Android（Fta 内置 magpie）下「浏览器登录」链路：
 `publicLoginBase` 3445→17842、等待超时 30 分钟、登录页自动跳转、37841 Android 助手 + WebView cookie/tenantId 自动收集。
-详见 [android/README.md](android/README.md)。
+插件宿主内置 37841 登录助手（不再需要单独跑桌面/独立助手）。详见 [android/README.md](android/README.md)。

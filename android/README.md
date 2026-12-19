@@ -5,7 +5,7 @@ Fta 的 magpie 跑在手机上时，点「浏览器登录」走不通，三处�
 
 1. `publicLoginBase()` 默认 `http://127.0.0.1:3445` —— 3445 是 magpie 的 API 网关（只认 `/v1/*`），`/__maas_login/start` 返回 404
 2. 真正的登录中转服务在 `127.0.0.1:17842`（插件自己 `startClientLoginServer()` 开的）
-3. 登录页 JS 会 `fetch("http://127.0.0.1:37841/start")` 找「本机登录助手」，Android 上 37841 无监听
+3. 登录页 JS 会 `fetch("http://127.0.0.1:37841/start")` 找「本机登录助手」，Android 上 37841 无监听 → `Failed to fetch`
 
 ## 改动（index.mjs）
 
@@ -14,33 +14,32 @@ Fta 的 magpie 跑在手机上时，点「浏览器登录」走不通，三处�
 | `publicLoginBase()` | `http://127.0.0.1:3445` | `http://127.0.0.1:17842` |
 | `clientBrowserLoginAuthorize` 等待超时 | 300000ms (5 分钟) | 1800000ms (30 分钟) |
 | `loginStartHtml()` 37841 返回 ok 后 | 显示「已打开专用无痕登录窗口…」 | `location.href = "https://maas.antdigital.com/console/token-plan"` 自动跳登录页 |
+| 新增 `startClientLoginHelperServer()` | — | 插件宿主进程**内置 37841 助手** + 登录后自动从 Fta WebView 读 cookie/tenantId 提交 |
 
-## android/maas-login-helper.mjs（37841 助手 v2）
+## 为什么「只装插件」就能用（不再卡 37841）
 
-- 监听 `127.0.0.1:37841`
-- `POST /start {state, report}` → 写 pending（`/data/local/tmp/fta-magpie/run/maas-login-pending.json`）
-- 每 3 秒扫 Fta 内置浏览器（WebView）：
-  - Cookies：`/data/data/io.github.spfn.eta/app_webview/Default/Cookies`（value 明文）
-  - Local Storage：`/data/data/io.github.spfn.eta/app_webview/Default/Local Storage/leveldb` 里的 `dtmaas_user_info`（tenantId）
-- 拿到 cookie + tenantId 后自动 `POST http://127.0.0.1:17842/__maas_login/result`，插件 callback 校验后写入 metadata
+`clientBrowserLoginAuthorize()` 现在同时起两个本地服务：
 
-## android/maas-login-collect.mjs
+- `127.0.0.1:17842` —— `/__maas_login/start`（页面）、`/__maas_login/result`（结果）
+- `127.0.0.1:37841` —— `/start`：页面 fetch 它 → 返回 `{ok:true}` → 页面跳 `https://maas.antdigital.com/console/token-plan`
 
-手动版收集脚本：`--dry` 只打印；不带参数直接提交。
+页面 POST `/start` 后，插件每 3 秒轮询本机 WebView 的登录态：
 
-## 用法（Fta magpie）
+- Cookies：`/data/data/<pkg>/app_webview/Default/Cookies`（或 `files/app_webview/Default/Cookies`），value 明文
+- Local Storage：同目录 `Local Storage/leveldb` 里的 `dtmaas_user_info`（tenantId / email）
+- 拿到 cookie + tenantId → `POST http://127.0.0.1:17842/__maas_login/result` → 插件 callback 用 `credit/plan/overview` 验证后写 metadata
 
-1. 用复制出来的 bun 跑助手（别用 magpie-bun：`magpie-toggle stop` 的 `plugin_pids()` 按 exe 路径会误杀）：
+要求：magpie 插件宿主以 root 运行（Fta 自带 magpie 即是），能读其它应用私有目录。
 
-   ```sh
-   /data/local/tmp/maas-login-helper/bun run /data/local/tmp/maas-login-helper/maas-login-helper.mjs
-   ```
+## 备用文件（旧方案，已不需要）
 
-2. Magpie → 蚂蚁数科 DTMaaS →「浏览器登录（在当前电脑的浏览器打开）」，填 DTMaaS API Key
-3. 页面自动跳 `https://maas.antdigital.com/console/token-plan` →「数字科技统一登录」（账号密码 / 短信 / 支付宝）
-4. 登录成功后 3 秒内助手自动提交，账号显示 Credits
+- `android/maas-login-helper.mjs` — 独立 bun 进程版 37841 助手（terminal_daemon 跑）
+- `android/maas-login-collect.mjs` — 手动收集脚本（`--dry` 只打印）
+
+插件内置后不再需要单独启动这两个脚本。
 
 ## 实测（2026-12-19，Fta magpie on Android）
 
+- 日志：`magpie-maas login helper listening on 127.0.0.1:37841` → `magpie-maas webview login submit: HTTP 200 {"ok":true}`
 - 两条 API key 账号均显示 Credits 2,000 / 本月已消费 0 credits / 邀请奖励(被推荐人) 0% (0 / 2,000)
-- 中间踩坑：先后两条 signin 快照提交，旧 cookie 会 403 `verifyUserSession failed`；用当前有效 cookie 重跑一次 signin 即可刷新
+- 踩坑：先后两条 signin 快照提交，旧 cookie 会 403 `verifyUserSession failed`；用当前有效 cookie 重跑一次 signin 即可刷新

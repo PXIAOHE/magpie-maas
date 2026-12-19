@@ -16,7 +16,7 @@
 
 import { spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { existsSync, mkdirSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, copyFileSync, rmSync } from "node:fs"
 import { createServer as createHttpServer } from "node:http"
 import { homedir, tmpdir } from "node:os"
 import { join as joinPath } from "node:path"
@@ -617,6 +617,151 @@ function startClientLoginServer() {
   return server
 }
 
+// ---------- Android / Fta magpie: 37841 登录助手内置在插件里 ----------
+// 桌面版靠用户在电脑上跑 client-helper；手机上没人跑 37841，页面会 Failed to fetch。
+// 这里直接在插件宿主进程里监听 127.0.0.1:37841，并在登录后从 Fta WebView 的
+// Cookies / Local Storage(leveldb) 里读会话与 tenantId，自动 POST 回 /__maas_login/result。
+const CLIENT_LOGIN_HELPER_PORT = Number(process.env.MAGPIE_MAAS_HELPER_PORT || 37841)
+let clientLoginHelperServer = null
+const clientLoginWatches = new Map()
+
+function webviewDefaultDirs() {
+  const out = []
+  try {
+    for (const pkg of readdirSync("/data/data")) {
+      for (const rel of ["app_webview/Default", "files/app_webview/Default"]) {
+        const d = `/data/data/${pkg}/${rel}`
+        try { if (existsSync(`${d}/Cookies`)) out.push(d) } catch {}
+      }
+    }
+  } catch {}
+  return out
+}
+
+async function readWebviewCookies(dir) {
+  const map = new Map()
+  const tmp = `/data/local/tmp/.maas-wv-${process.pid}-${Date.now()}.db`
+  try {
+    copyFileSync(`${dir}/Cookies`, tmp)
+    const { Database } = await import("bun:sqlite")
+    const db = new Database(tmp, { readonly: true })
+    try {
+      const rows = db.query("select name, value from cookies where host_key like '%antdigital%' and length(value) > 0").all()
+      for (const r of rows) map.set(r.name, r.value)
+    } finally { db.close() }
+  } catch {} finally { try { rmSync(tmp, { force: true }) } catch {} }
+  return map
+}
+
+function findWebviewUserInfo(dir) {
+  const ld = `${dir}/Local Storage/leveldb`
+  let files = []
+  try { files = readdirSync(ld).filter((f) => /\.(log|ldb)$/.test(f)) } catch { return null }
+  for (const f of files) {
+    let buf
+    try { buf = readFileSync(`${ld}/${f}`) } catch { continue }
+    for (const enc of ["utf8", "utf16le"]) {
+      const s = buf.toString(enc)
+      let i = s.indexOf("dtmaas_user_info")
+      while (i >= 0) {
+        const chunk = s.slice(i, i + 2000)
+        const m = chunk.match(/\{[^{}]*"tenantId"[^{}]*\}/)
+        if (m) { try { return JSON.parse(m[0]) } catch {} }
+        const t = chunk.match(/tenantId\D{1,12}([A-Za-z0-9_-]{4,64})/)
+        if (t) return { tenantId: t[1] }
+        i = s.indexOf("dtmaas_user_info", i + 1)
+      }
+    }
+  }
+  return null
+}
+
+async function submitClientLoginFromWebview(rec) {
+  for (const dir of webviewDefaultDirs()) {
+    const cookies = await readWebviewCookies(dir)
+    if (!cookies.size) continue
+    const info = findWebviewUserInfo(dir) || {}
+    const tenantId = String(info.tenantId || info.userId || info.uid || info.id || "").trim()
+    if (!tenantId) continue
+    const cookie = [...cookies].map(([k, v]) => `${k}=${v}`).join("; ")
+    const payload = { state: rec.state, tenantId, cookie }
+    const email = String(info.email || info.userEmail || info.mail || "").trim()
+    if (email) payload.email = email
+    const r = await fetch(rec.report, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+    const t = await r.text().catch(() => "")
+    console.error(`magpie-maas webview login submit: HTTP ${r.status} ${String(t).slice(0, 120)}`)
+    if (r.ok) return true
+  }
+  return false
+}
+
+function watchClientLogin(rec) {
+  if (clientLoginWatches.has(rec.state)) return
+  const started = Date.now()
+  const timer = setInterval(async () => {
+    if (Date.now() - started > 35 * 60 * 1000) { clearInterval(timer); clientLoginWatches.delete(rec.state); return }
+    try {
+      const ok = await submitClientLoginFromWebview(rec)
+      if (ok) { clearInterval(timer); clientLoginWatches.delete(rec.state) }
+    } catch {}
+  }, 3000)
+  timer.unref?.()
+  clientLoginWatches.set(rec.state, timer)
+}
+
+function startClientLoginHelperServer() {
+  if (clientLoginHelperServer) return clientLoginHelperServer
+  const server = createHttpServer((req, res) => {
+    const origin = req.headers.origin || "*"
+    const cors = {
+      "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+      "Cache-Control": "no-store",
+    }
+    if (req.method === "OPTIONS") { res.writeHead(204, cors); res.end(); return }
+    const u = new URL(req.url || "/", "http://127.0.0.1")
+    if (req.method === "POST" && u.pathname === "/start") {
+      let body = ""
+      req.on("data", (c) => { body += c; if (body.length > 65536) req.destroy() })
+      req.on("end", () => {
+        let d = null
+        try { d = JSON.parse(body) } catch {}
+        if (!d || !d.state) {
+          res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", ...cors })
+          res.end(JSON.stringify({ ok: false, error: "missing state" }))
+          return
+        }
+        const rec = {
+          state: String(d.state),
+          report: String(d.report || "http://127.0.0.1:17842/__maas_login/result"),
+          ts: Date.now(),
+        }
+        watchClientLogin(rec)
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", ...cors })
+        res.end(JSON.stringify({ ok: true, android: true, loginUrl: "https://maas.antdigital.com/console/token-plan" }))
+      })
+      return
+    }
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" })
+    res.end("not found")
+  })
+  server.on("error", (err) => {
+    console.error(`magpie-maas login helper server: ${err.message}`)
+    if (clientLoginHelperServer === server) clientLoginHelperServer = null
+  })
+  server.listen(CLIENT_LOGIN_HELPER_PORT, "127.0.0.1", () => {
+    console.error(`magpie-maas login helper listening on 127.0.0.1:${CLIENT_LOGIN_HELPER_PORT}`)
+  })
+  server.unref?.()
+  clientLoginHelperServer = server
+  return server
+}
+
 /**
  * 云端 Magpie 的浏览器登录：服务器不启动 Chrome。
  *
@@ -629,6 +774,7 @@ async function clientBrowserLoginAuthorize(inputs) {
   const apiKey = String(inputs?.apiKey || "").trim()
   if (!apiKey) throw new Error("请先填 DTMaaS API Key（和 API Key 登录同一个 Key）")
   startClientLoginServer()
+  startClientLoginHelperServer()
   const state = randomBytes(16).toString("hex")
   let resolveResult
   const promise = new Promise((resolve) => { resolveResult = resolve })
